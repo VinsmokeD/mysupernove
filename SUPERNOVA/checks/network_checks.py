@@ -1,10 +1,35 @@
+import re
 import socket
+
+from core.sanitize import clean_text
 
 try:
     from smb.SMBConnection import SMBConnection
     HAS_PYSMB = True
 except ImportError:
     HAS_PYSMB = False
+
+_FTP_FINAL_LINE = re.compile(r"^(\d{3}) ", re.MULTILINE)
+
+def read_ftp_reply(sock, max_bytes=8192):
+    """
+    Reads one full FTP reply. Replies can span several lines ('220-Welcome' ...
+    '220 Ready') and several TCP packets; the reply ends at a line that starts
+    with a 3-digit code followed by a space. Returns (code, text).
+    """
+    data = b""
+    while len(data) < max_bytes:
+        chunk = sock.recv(1024)
+        if not chunk:
+            break
+        data += chunk
+        text = data.decode('utf-8', errors='ignore')
+        finals = _FTP_FINAL_LINE.findall(text)
+        if finals and text.endswith("\n"):
+            return finals[-1], text
+    text = data.decode('utf-8', errors='ignore')
+    finals = _FTP_FINAL_LINE.findall(text)
+    return (finals[-1] if finals else ""), text
 
 def check_ftp(target: str, port: int = 21) -> dict:
     """
@@ -30,23 +55,33 @@ def check_ftp(target: str, port: int = 21) -> dict:
         
         result["status"] = "Open"
         try:
-            banner = s.recv(1024).decode('utf-8', errors='ignore').strip()
-            result["banner"] = banner
-        except:
+            _code, banner = read_ftp_reply(s)
+            result["banner"] = clean_text(banner) or "No banner"
+        except OSError:
             result["banner"] = "No banner"
 
         # 2. Check Anonymous Login
         s.sendall(b"USER anonymous\r\n")
-        response_user = s.recv(1024).decode('utf-8', errors='ignore')
-        
-        s.sendall(b"PASS anonymous@\r\n")
-        response_pass = s.recv(1024).decode('utf-8', errors='ignore')
-        
-        if "230" in response_pass:  # 230 User logged in, proceed.
+        user_code, _ = read_ftp_reply(s)
+
+        if user_code == "230":  # Logged in without even needing a password
             result["vulnerable"] = True
-            result["description"] = "Anonymous FTP login allowed (Code 230)."
+            result["description"] = "Anonymous FTP login allowed without a password (Code 230)."
+        elif user_code == "331":  # Server wants a password
+            s.sendall(b"PASS anonymous@\r\n")
+            pass_code, _ = read_ftp_reply(s)
+            if pass_code == "230":  # 230 User logged in, proceed.
+                result["vulnerable"] = True
+                result["description"] = "Anonymous FTP login allowed (Code 230)."
+            else:
+                result["description"] = f"Anonymous login disabled (Code {pass_code or 'none'})."
         else:
-            result["description"] = "Anonymous login disabled."
+            result["description"] = f"Anonymous login disabled (Code {user_code or 'none'})."
+
+        try:
+            s.sendall(b"QUIT\r\n")
+        except OSError:
+            pass
 
     except Exception as e:
         result["error"] = str(e)
@@ -65,6 +100,7 @@ def check_smb(target: str, port: int = 445) -> dict:
         "service": "SMB",
         "port": port,
         "status": "Closed",
+        "vulnerable": False,
         "description": "Port is closed"
     }
     
@@ -79,10 +115,10 @@ def check_smb(target: str, port: int = 445) -> dict:
         client_name = "VulnScanner"
         server_name = target 
         
-        # Connect with an empty username and password for Guest
+        # Connect with an empty username and password (anonymous / null session)
         conn = SMBConnection(
             username="",
-            password="",
+            password="",  # nosec B106 - intentional anonymous login test
             my_name=client_name,
             remote_name=server_name,
             domain="",
@@ -101,9 +137,10 @@ def check_smb(target: str, port: int = 445) -> dict:
                 # Listing shares is a good way to verify access
                 shares = conn.listShares(timeout=3)
                 result["vulnerable"] = True
-                result["description"] = f"SMB Guest access allowed. Found {len(shares)} shares."
+                result["description"] = (f"SMB anonymous (null session) access allowed. "
+                                         f"Found {len(shares)} shares.")
             except Exception:
-                result["description"] = "SMB Open, but Guest access denied."
+                result["description"] = "SMB Open, but anonymous access denied."
         
         else:
             result["status"] = "Closed"
@@ -116,7 +153,7 @@ def check_smb(target: str, port: int = 445) -> dict:
         if conn:
             try:
                 conn.close()
-            except:
+            except Exception:  # nosec B110 - best-effort cleanup
                 pass
 
     return result
@@ -147,8 +184,8 @@ def check_telnet(target: str, port: int = 23) -> dict:
             
             try:
                 banner = s.recv(1024).decode('utf-8', errors='ignore').strip()
-                result["banner"] = banner
-            except:
+                result["banner"] = clean_text(banner)
+            except OSError:  # nosec B110 - a silent Telnet server is still a finding
                 pass
 
     except Exception as e:
@@ -161,12 +198,14 @@ def check_telnet(target: str, port: int = 23) -> dict:
 
 def check_rdp(target: str, port: int = 3389) -> dict:
     """
-    Checks if RDP port is open and attempts a basic handshake.
+    Checks if the RDP port is open. It does not do an RDP handshake, so it cannot
+    tell whether NLA is enforced; the finding is informational.
     """
     result = {
         "service": "RDP",
         "port": port,
         "status": "Closed",
+        "vulnerable": False,
         "description": "Port is closed"
     }
 
