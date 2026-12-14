@@ -1,0 +1,14 @@
+# Scan output: reports list internal hosts and the local user name
+report.json
+*.report.json
+.supernova-*.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local secrets and logs
+.env
+*.log
