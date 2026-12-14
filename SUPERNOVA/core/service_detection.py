@@ -2,6 +2,8 @@ import re
 import socket
 import time
 
+from core.sanitize import clean_text
+
 def active_probe(ip, port, timeout=1.0):
     """
     Sends specific active payloads to "wake up" services that don't send banners automatically.
@@ -22,14 +24,20 @@ def active_probe(ip, port, timeout=1.0):
                 time.sleep(0.5) # Wait half a second for the service to reply
 
             return s.recv(1024).decode('utf-8', errors='ignore')
-    except:
+    except (OSError, ValueError, OverflowError):
         return ""
 
 def detect_service_and_version(banner, port=None, target_ip=None):
     """
     Analyzes the banner to identify the service name and extract its exact version.
     Uses a Confidence Level system (Verified vs. Maybe).
+    The banner is untrusted input from the remote host, so the returned version
+    text is cleaned (no control characters, limited length) before it is used.
     """
+    service, version = _detect(banner, port, target_ip)
+    return clean_text(service), clean_text(version)
+
+def _detect(banner, port=None, target_ip=None):
     service = "Unknown"
     version = "Unknown"
 
@@ -58,8 +66,8 @@ def detect_service_and_version(banner, port=None, target_ip=None):
     # We have a valid banner, let's analyze it to find the exact service and version
     banner_upper = str(banner).upper()
 
-    # Check for SSH
-    if "SSH-" in banner_upper:
+    # Check for SSH (the identification string must start the banner, RFC 4253)
+    if banner_upper.lstrip().startswith("SSH-"):
         service = "SSH (Verified)"
         # Extract the version number using regular expressions
         match = re.search(r'SSH-\d\.\d-(.+)', str(banner))
@@ -84,9 +92,9 @@ def detect_service_and_version(banner, port=None, target_ip=None):
         version = clean_banner.split('\r')[0].split('\n')[0].strip()
 
     # Check for FTP
-    elif "FTP" in banner_upper or str(banner).startswith("220 "):
+    elif "FTP" in banner_upper or re.match(r'220[ -]', str(banner)):
         service = "FTP (Verified)"
-        clean_banner = str(banner).replace("220 ", "").replace("-", " ").strip()
+        clean_banner = re.sub(r'^220[ -]', '', str(banner)).strip()
         version = clean_banner.split('\r')[0].split('\n')[0].strip()
 
     # Check for SMB/SAMBA
@@ -94,8 +102,13 @@ def detect_service_and_version(banner, port=None, target_ip=None):
         service = "SMB (Verified)"
         version = "SMB Service Detected"
 
+    # Check for IMAP (greeting is '* OK ...')
+    elif banner_upper.startswith("* OK") or "IMAP" in banner_upper:
+        service = "IMAP (Verified)"
+        version = str(banner).split('\n')[0].strip()[:50]
+
     # Check for POP3 (Dovecot, etc.)
-    elif "+OK" in banner_upper or "POP3" in banner_upper:
+    elif banner_upper.startswith("+OK") or "POP3" in banner_upper:
         service = "POP3 (Verified)"
         version = str(banner).split('\n')[0].strip()[:50]
 

@@ -4,13 +4,18 @@ import sys
 import os
 import ipaddress
 import json
+import re
+import socket
+import tempfile
 
 # Add the current directory to the system path to ensure the 'core' module imports correctly
 current_dir = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, current_dir)
 
 from core.scanner import run_scan
-from checks.runner import CheckRunner
+from core.sanitize import clean_text
+from checks.network_checks import check_ftp, check_smb, check_telnet, check_rdp
+from checks.web_checks import check_http, check_security_headers
 
 def print_banner():    
     # Define ANSI color codes for a professional terminal appearance
@@ -30,33 +35,95 @@ def print_banner():
     """
     
     print(CYAN + ascii_art + RESET)
-    print(f"    {RED}[+] {WHITE}Internal Vulnerability Scanner Core")
+    print(f"    {RED}[+] {WHITE}Internal Vulnerability Scanner Core{RESET}")
 
-def get_ips_from_target(target_str):
-    """
-    Parses the user's target input. 
-    Returns a list of IP addresses for both single IPs and subnets (CIDR).
-    """
+# Largest scope accepted in one run (a /16). Bigger ranges are almost always a typo.
+MAX_HOSTS = 65536
+
+# Hostnames may only contain these characters (RFC 1123); anything else is rejected
+HOSTNAME_PATTERN = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$")
+
+class TargetError(ValueError):
+    """Raised when the target is invalid or outside the allowed scope."""
+
+def _parse_network(target_str):
+    """Turns an IP, a CIDR range or a hostname into an ip_network object."""
+    if '/' in target_str:
+        try:
+            return ipaddress.ip_network(target_str, strict=False)
+        except ValueError:
+            raise TargetError(f"Invalid CIDR range '{target_str}'.")
     try:
-        # Check if the target is a subnet (e.g., 192.168.1.0/24)
-        if '/' in target_str:
-            network = ipaddress.ip_network(target_str, strict=False)
-            return [str(ip) for ip in network.hosts()]
-        # Handle a single IP address
-        else:
-            ip = ipaddress.ip_address(target_str)
-            return [str(ip)]
+        return ipaddress.ip_network(ipaddress.ip_address(target_str))
     except ValueError:
-        return None
+        pass
+
+    # Not an IP: treat it as a hostname and resolve it to one IPv4 address
+    if not HOSTNAME_PATTERN.match(target_str):
+        raise TargetError(f"Invalid target '{target_str}'. Use an IP, a CIDR range or a hostname.")
+    try:
+        infos = socket.getaddrinfo(target_str, None, socket.AF_INET, socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError):
+        raise TargetError(f"Could not resolve hostname '{target_str}' to an IPv4 address.")
+    resolved = infos[0][4][0]
+    print(f"\033[94m[*] {target_str} resolved to {resolved}\033[0m")
+    return ipaddress.ip_network(resolved)
+
+def is_internal_network(network):
+    """True if every address in the range is private, loopback or link-local."""
+    return network.is_private or network.is_loopback or network.is_link_local
+
+def get_ips_from_target(target_str, allow_public=False, max_hosts=MAX_HOSTS):
+    """
+    Parses the user's target input (IP, CIDR or hostname) and enforces scope rules:
+    - IPv4 only (the scanner uses IPv4 sockets)
+    - no multicast, reserved, unspecified (0.0.0.0/8) addresses
+    - at most max_hosts addresses
+    - only private/internal ranges unless allow_public is True
+    Returns a list of IP strings, or raises TargetError with a readable message.
+    """
+    target_str = (target_str or "").strip()
+    if not target_str:
+        raise TargetError("Empty target.")
+
+    network = _parse_network(target_str)
+
+    if network.version != 4:
+        raise TargetError("IPv6 targets are not supported yet.")
+    if (network.is_multicast or network.is_reserved or network.is_unspecified
+            or network.overlaps(ipaddress.ip_network("0.0.0.0/8"))):
+        raise TargetError(f"'{network}' is a multicast, reserved or unspecified range and cannot be scanned.")
+    if network.num_addresses > max_hosts:
+        raise TargetError(f"'{network}' has {network.num_addresses} addresses; the limit is {max_hosts} (a /16). "
+                          "Split it into smaller ranges.")
+    if not is_internal_network(network):
+        if not allow_public:
+            raise TargetError(f"'{network}' is not a private/internal range. SUPERNOVA only scans internal lab "
+                              "networks by default. If you are authorised to test it, add --allow-public.")
+        print(f"\033[93m[!] WARNING: {network} includes public addresses. Make sure you have written "
+              "permission to scan it.\033[0m")
+
+    ips = [str(ip) for ip in network.hosts()]
+    # Older Python versions return no hosts for a /32 or /31
+    if not ips:
+        ips = [str(ip) for ip in network]
+    return ips
+
+def _parse_port_number(text):
+    port = int(text.strip())
+    if not 1 <= port <= 65535:
+        raise ValueError(f"port {port} is outside 1-65535")
+    return port
 
 def parse_ports(port_arg):
     """
-    Translates the user's port input into a list of integers.
-    Supports predefined lists, ranges, and comma-separated values.
+    Translates the user's port input into a sorted list of unique integers.
+    Supports predefined lists, ranges, comma-separated values and mixes like '22,80,8000-8100'.
+    Exits with an error message on invalid input.
     """
     # Predefined common port lists
     top_15 = [21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445, 3306, 3389, 8080]
-    top_100 = [7, 9, 13, 21, 22, 23, 25, 26, 37, 53, 79, 80, 81, 88, 106, 110, 111, 113, 119, 135, 139, 143, 144, 179, 199, 389, 427, 443, 444, 445, 465, 513, 514, 515, 543, 544, 548, 554, 587, 631, 646, 873, 990, 993, 995, 1025, 1026, 1027, 1028, 1029, 1110, 1433, 1720, 1723, 1755, 1900, 2000, 2001, 2049, 2121, 2717, 3000, 3128, 3306, 3389, 3986, 4899, 5000, 5009, 5051, 5060, 5190, 5357, 5432, 5631, 5666, 5800, 5900, 6000, 6001, 6646, 7070, 8000, 8008, 8009, 8080, 8081, 8443, 8888, 9100, 9999, 10000, 32768, 49152, 49153, 49154, 49155, 49156, 49157]
+    top_100 = [7, 9, 13, 21, 22, 23, 25, 26, 37, 53, 79, 80, 81, 88, 106, 110, 111, 113, 119, 135, 139, 143, 144, 179, 199, 389, 427, 443, 444, 445, 465, 513, 514, 515, 543, 544, 548, 554, 587, 631, 646, 873, 990, 993, 995, 1025, 1026, 1027, 1028, 1029, 1110, 1433, 1720, 1723, 1755, 1900, 2000, 2001, 2049, 2121, 2717, 3000, 3128, 3306, 3389, 3986, 4899, 5000, 5009, 5051, 5060, 5101, 5190, 5357, 5432, 5631, 5666, 5800, 5900, 6000, 6001, 6646, 7070, 8000, 8008, 8009, 8080, 8081, 8443, 8888, 9100, 9999, 10000, 32768, 49152, 49153, 49154, 49155, 49156, 49157]
 
     # Default to top 15 if no argument is provided
     if not port_arg:
@@ -69,21 +136,44 @@ def parse_ports(port_arg):
         return list(range(1, 65536))
     elif port_arg == 'top100':
         return top_100
-    # Handle port ranges (e.g., 1-1000)
-    elif '-' in port_arg:
-        try:
-            start, end = port_arg.split('-')
-            return list(range(int(start), int(end) + 1))
-        except ValueError:
-            print("\033[91m[!] Error: Invalid port range format. Use start-end (e.g., 1-1000).\033[0m")
-            sys.exit(1)
-    # Handle comma-separated ports (e.g., 22,80,443)
-    else:
-        try:
-            return [int(p.strip()) for p in port_arg.split(',')]
-        except ValueError:
-            print("\033[91m[!] Error: Ports must be numbers separated by commas.\033[0m")
-            sys.exit(1)
+
+    # Handle comma-separated ports and ranges (e.g., 22,80,443 or 1-1000)
+    ports = set()
+    try:
+        for item in port_arg.split(','):
+            item = item.strip()
+            if '-' in item:
+                start_text, end_text = item.split('-', 1)
+                start, end = _parse_port_number(start_text), _parse_port_number(end_text)
+                if start > end:
+                    raise ValueError(f"range {item} starts after it ends")
+                ports.update(range(start, end + 1))
+            else:
+                ports.add(_parse_port_number(item))
+    except ValueError as e:
+        print(f"\033[91m[!] Error: Invalid ports '{port_arg}' ({e}). Use e.g. 22,80,443 or 1-1000.\033[0m")
+        sys.exit(1)
+    return sorted(ports)
+
+def positive_timeout(value):
+    """argparse type: a timeout greater than 0 and at most 60 seconds."""
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a number")
+    if not 0 < number <= 60:
+        raise argparse.ArgumentTypeError("must be greater than 0 and at most 60 seconds")
+    return number
+
+def thread_count(value):
+    """argparse type: number of parallel port probes, 1 to 500."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a whole number")
+    if not 1 <= number <= 500:
+        raise argparse.ArgumentTypeError("must be between 1 and 500")
+    return number
 
 def parse_arguments():
     """
@@ -91,29 +181,84 @@ def parse_arguments():
     Defines flags for targets, ports, speed, and specific security modules.
     """
     parser = argparse.ArgumentParser(
-        description="SUPERNOVA Internal Vulnerability Scanner",
-        usage="supernova -t <TARGET_IP_OR_CIDR> [options]"
+        description="SUPERNOVA Internal Vulnerability Scanner (authorised lab networks only)",
+        usage="supernova -t <TARGET_IP_CIDR_OR_HOSTNAME> [options]"
     )
     
     parser.add_argument("-t", "--target", dest="target", required=True, 
-                        help="Target IP or Subnet CIDR (e.g., 192.168.1.1 or 192.168.1.0/24)")
+                        help="Target IP, subnet CIDR or hostname (e.g., 192.168.1.1, 192.168.1.0/24, lab-dc01)")
     
     parser.add_argument("-p", "--ports", dest="ports", 
-                        help="Ports to scan: 'top100', 'all', '1-1000', or '22,80' (Default: top 15)")
+                        help="Ports to scan: 'top100', 'all', '1-1000', '22,80' or '22,8000-8100' (Default: top 15)")
     
-    parser.add_argument("--speed", dest="speed", type=float, default=1.0, 
-                        help="Timeout in seconds per port (default: 1.0).")
+    parser.add_argument("--speed", dest="speed", type=positive_timeout, default=1.0, 
+                        help="Timeout in seconds per port and per ping (default: 1.0).")
+
+    parser.add_argument("--threads", dest="threads", type=thread_count, default=50,
+                        help="Parallel port probes per host (default: 50, max: 500).")
 
     parser.add_argument("-o", "--output", dest="output", default="report.json", 
                         help="Output JSON file name (default: report.json).")
 
-    # Future security check flags
+    parser.add_argument("--no-ping", "-Pn", dest="no_ping", action="store_true",
+                        help="Skip the ping check and treat every host as up (for hosts that block ICMP).")
+
+    parser.add_argument("--allow-public", dest="allow_public", action="store_true",
+                        help="Allow targets outside private/internal ranges. Only with written permission.")
+
+    # Security check flags
     parser.add_argument("--all", action="store_true", help="Run all security checks")
     parser.add_argument("--ftp", action="store_true", help="Run FTP checks only")
     parser.add_argument("--smb", action="store_true", help="Run SMB checks only")
-    parser.add_argument("--http", action="store_true", help="Run HTTP/HTTPS checks only")
+    parser.add_argument("--http", action="store_true", help="Run HTTP checks only")
+    parser.add_argument("--telnet", action="store_true", help="Run Telnet checks only")
+    parser.add_argument("--rdp", action="store_true", help="Run RDP checks only")
 
     return parser.parse_args()
+
+# Which check functions run for each flag, the ports they always cover, and the
+# service names (from service detection) that also send a port to them.
+CHECK_PLAN = [
+    ("ftp", "FTP", {21}, ("FTP",), (check_ftp,)),
+    ("smb", "SMB", {445}, ("SMB",), (check_smb,)),
+    ("http", "HTTP", {80, 8000, 8008, 8080, 8081, 8888}, ("HTTP", "HTTP-Proxy"), (check_http, check_security_headers)),
+    ("telnet", "Telnet", {23}, ("Telnet",), (check_telnet,)),
+    ("rdp", "RDP", {3389}, ("RDP",), (check_rdp,)),
+]
+
+def _service_matches(service, names):
+    service = str(service).upper()
+    for name in names:
+        name = name.upper()
+        if service.startswith(name + " (") or f"(MAYBE: {name}?)" in service:
+            return True
+    return False
+
+def select_ports(host_ports, default_ports, service_names):
+    """Open ports that a check should look at: its usual ports plus any port where that service was detected."""
+    return sorted({entry["port"] for entry in host_ports
+                   if entry["port"] in default_ports or _service_matches(entry.get("service", ""), service_names)})
+
+def write_report(path, data):
+    """
+    Writes the JSON report safely: to a private (0600) temp file in the same
+    folder, then renamed over the target. The report lists internal hosts and
+    the local user name, so other users should not be able to read it, and the
+    rename replaces a planted symlink instead of writing through it.
+    """
+    path = os.path.abspath(path)
+    fd, tmp_path = tempfile.mkstemp(prefix=".supernova-", suffix=".json", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as json_file:
+            json.dump(data, json_file, indent=4)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return path
 
 def main():
     """
@@ -129,28 +274,29 @@ def main():
         
     args = parse_arguments()
     
-    # Validate and process the target IP/Subnet
-    target_ips = get_ips_from_target(args.target)
-    if not target_ips:
-        print(f"\033[91m[!] Error: Invalid Target format '{args.target}'. Please use a valid IP or CIDR.\033[0m")
+    # Validate the target and make sure it is inside the allowed scope
+    try:
+        target_ips = get_ips_from_target(args.target, allow_public=args.allow_public)
+    except TargetError as e:
+        print(f"\033[91m[!] Error: {clean_text(e)}\033[0m")
         sys.exit(1)
         
     # Process the requested ports
     target_ports = parse_ports(args.ports)
     
-    print(f"\033[94m[*] Preparing to scan {len(target_ports)} ports...\033[0m")
+    print(f"\033[94m[*] Preparing to scan {len(target_ports)} ports on {len(target_ips)} host(s)...\033[0m")
 
     # Determine which security checks to run based on CLI flags
-    run_checks = args.all or args.ftp or args.smb or args.http
+    selected_checks = [plan for plan in CHECK_PLAN if args.all or getattr(args, plan[0])]
 
     try:
         # Execute the core scanning engine
-        scan_results = run_scan(target_ips=target_ips, scope_name=args.target, ports_to_scan=target_ports, timeout_sec=args.speed)
+        scan_results = run_scan(target_ips=target_ips, scope_name=args.target, ports_to_scan=target_ports,
+                                timeout_sec=args.speed, skip_ping=args.no_ping, max_threads=args.threads)
         
-        # Step 4 (Optional): Run security checks if any check flags were provided
-        if run_checks:
+        # Step 5 (Optional): Run security checks if any check flags were provided
+        if selected_checks:
             print(f"\n\033[96m[*] Running Security Checks...\033[0m")
-            runner = CheckRunner()
             
             for ip in target_ips:
                 # Only run checks on hosts that are UP
@@ -158,40 +304,18 @@ def main():
                 if host_data.get("status") != "up":
                     continue
                 
-                open_ports = [p["port"] for p in host_data.get("ports", [])]
+                host_ports = host_data.get("ports", [])
                 check_results = []
-                
-                # Run FTP checks
-                if args.all or args.ftp:
-                    from checks.network_checks import check_ftp
-                    ftp_port = 21 if 21 in open_ports else None
-                    if ftp_port:
-                        print(f"  [{ip}] Checking FTP (port {ftp_port})...")
-                        check_results.append(check_ftp(ip, ftp_port))
-                    else:
-                        print(f"  [{ip}] FTP port 21 not open, skipping FTP check.")
-                
-                # Run SMB checks
-                if args.all or args.smb:
-                    from checks.network_checks import check_smb
-                    smb_port = 445 if 445 in open_ports else None
-                    if smb_port:
-                        print(f"  [{ip}] Checking SMB (port {smb_port})...")
-                        check_results.append(check_smb(ip, smb_port))
-                    else:
-                        print(f"  [{ip}] SMB port 445 not open, skipping SMB check.")
-                
-                # Run HTTP checks
-                if args.all or args.http:
-                    from checks.web_checks import check_http, check_security_headers
-                    http_port = 80 if 80 in open_ports else (8080 if 8080 in open_ports else None)
-                    if http_port:
-                        print(f"  [{ip}] Checking HTTP (port {http_port})...")
-                        check_results.append(check_http(ip, http_port))
-                        print(f"  [{ip}] Checking Security Headers (port {http_port})...")
-                        check_results.append(check_security_headers(ip, http_port))
-                    else:
-                        print(f"  [{ip}] HTTP port 80/8080 not open, skipping HTTP checks.")
+
+                for _flag, label, default_ports, service_names, check_functions in selected_checks:
+                    ports = select_ports(host_ports, default_ports, service_names)
+                    if not ports:
+                        print(f"  [{ip}] No open {label} port found, skipping {label} checks.")
+                        continue
+                    for port in ports:
+                        for check in check_functions:
+                            print(f"  [{ip}] Running {check.__name__} on port {port}...")
+                            check_results.append(check(ip, port))
                 
                 # Add check results to the scan report
                 if check_results:
@@ -203,18 +327,22 @@ def main():
                     for c in check_results:
                         status_color = "\033[91m" if c.get("vulnerable") else "\033[92m"
                         vuln_label = "VULNERABLE" if c.get("vulnerable") else "OK"
-                        print(f"    {status_color}[{vuln_label}]\033[0m {c.get('service', 'N/A')}: {c.get('description', 'N/A')}")
+                        print(f"    {status_color}[{vuln_label}]\033[0m {clean_text(c.get('service', 'N/A'))} "
+                              f"({c.get('port')}): {clean_text(c.get('description', 'N/A'))}")
         
         # Save the results to the specified JSON file for reporting
-        with open(args.output, 'w') as json_file:
-            json.dump(scan_results, json_file, indent=4)
+        try:
+            saved_path = write_report(args.output, scan_results)
+        except OSError as e:
+            print(f"\n\033[91m[!] Could not write report to {args.output}: {e}\033[0m")
+            sys.exit(1)
             
-        print(f"\n\033[92m[+] Scan report successfully saved to: {args.output}\033[0m")
+        print(f"\n\033[92m[+] Scan report successfully saved to: {saved_path}\033[0m")
 
     # Handle Ctrl+C gracefully without throwing messy errors
     except KeyboardInterrupt:
-        print(f"\n\033[93m[!] Scan interrupted by user. Exiting...\033[0m")
-        sys.exit(0)
+        print(f"\n\033[93m[!] Scan interrupted by user. No report was written. Exiting...\033[0m")
+        sys.exit(130)
 
 if __name__ == "__main__":
     main()
